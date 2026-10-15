@@ -39,6 +39,13 @@ namespace zifi {
 namespace {
 
 constexpr uint32_t kWifiTimeoutMs = 10000;
+// Сколько попытка подключения к той же сети может идти сама, прежде чем
+// начинать её заново. Повторяет попытку Arduino (setAutoReconnect), поэтому
+// команда Z80, пришедшая посреди подключения, обязана дождаться, а не
+// оборвать: с медленной точкой доступа (дольше kWifiTimeoutMs) заставка
+// погоды повторяла WIFI_INI через 10, 20, 30 секунд, и каждый повтор начинал
+// всё сначала — погода не приходила никогда.
+constexpr uint32_t kWifiAttemptMs = 30000;
 // Обычному TCP хватало 6 КиБ, но цепочка processHttpGet -> WiFiClientSecure ->
 // mbedTLS использует существенно больше стека во время проверки сертификата и
 // рукопожатия. Переполнение этой задачи перезапускает ESP, а Z80 продолжает
@@ -47,6 +54,16 @@ constexpr uint32_t kNetworkStackBytes = 16384;
 constexpr UBaseType_t kNetworkPriority = 2;
 constexpr BaseType_t kNetworkCore = 0;
 constexpr uint32_t kWifiSignalIntervalMs = 2000;
+// Сколько ждать после подачи питания, прежде чем включать радио Wi-Fi. После
+// выключения и включения Evo esp_info.sna перестал видеть ESP, а кнопка RESET
+// на самом модуле всё лечила. Отличие холодного старта от этой кнопки одно:
+// питание ещё нарастает. Поэтому самый большой импульс тока у ESP32-S3 —
+// включение радио — переносим на момент, когда 3,3 В основной платы уже
+// установились. Для Z80 задержка незаметна: UART обслуживается с первых
+// миллисекунд, а Wi-Fi нужен только после запуска плагина.
+constexpr uint32_t kRadioSettleMs = 2500;
+// Прошлый запуск кончился просадкой питания — ждём заметно дольше.
+constexpr uint32_t kRadioSettleBrownoutMs = 8000;
 // Сколько файловый сервер может молчать, прежде чем радио снова начнёт спать.
 constexpr uint32_t kWifiAwakeIdleMs = 10UL * 60UL * 1000UL;
 // Сколько сетевая задача ждёт конца сеанса обновления WC по команде STOP.
@@ -227,6 +244,7 @@ class Application {
   void processIpConfig();
   void processNetProxyStatus();
   void updateProxyState();
+  void onWifiConnected();
 
   void handle(const PacketView& packet);
   void handleSysInfo();
@@ -281,6 +299,17 @@ class Application {
   volatile uint32_t fileActivityMs_;
   bool fileServerWasRunning_;
   bool wifiAwake_;
+  // Момент (мс от старта прошивки), раньше которого сетевая задача не включает
+  // радио. Ноль означает «включать сразу»: питание уже установилось.
+  uint32_t radioSettleUntilMs_;
+  bool radioBrownout_;
+  // Момент начала текущей попытки подключения; 0 — попытки не было. Единица
+  // в младшем бите нужна, чтобы отличать её от нуля на первой миллисекунде.
+  uint32_t wifiBeganMs_;
+  // Для этого подключения уже сделаны разовые шаги: время по NTP и прокси.
+  bool wifiConfigured_;
+  // Прокси проверен в ходе текущей команды — второй раз не нужно.
+  bool proxyUpdated_;
   uint8_t configCache_[ConfigStore::kMaxIniSize];
   uint8_t response_[kMaxPayload];
 };
@@ -319,6 +348,11 @@ Application::Application()
       fileActivityMs_(0),
       fileServerWasRunning_(false),
       wifiAwake_(false),
+      radioSettleUntilMs_(0),
+      radioBrownout_(false),
+      wifiBeganMs_(0),
+      wifiConfigured_(false),
+      proxyUpdated_(false),
       configCache_{},
       response_{} {}
 
@@ -370,6 +404,18 @@ void Application::begin() {
   clearError();
   bool startupHealthy = true;
 
+  // Радио включится не сразу: см. networkTaskLoop(). Отсчёт ведётся от старта
+  // прошивки, поэтому время, уже потраченное на инициализацию, идёт в зачёт.
+  // Программный сброс (SYS_RESET из update.sna, перезапуск после OTA) ждать не
+  // должен: питание к этому моменту давно установилось.
+  const esp_reset_reason_t resetReason = esp_reset_reason();
+  radioBrownout_ = resetReason == ESP_RST_BROWNOUT;
+  if (radioBrownout_) {
+    radioSettleUntilMs_ = kRadioSettleBrownoutMs;
+  } else if (resetReason == ESP_RST_POWERON || resetReason == ESP_RST_UNKNOWN) {
+    radioSettleUntilMs_ = kRadioSettleMs;
+  }
+
   // WIFI_INI сохраняется целиком. После SYS_RESET сеть поднимается без участия
   // zifi.spg — это обязательное условие для update.sna.
   char configError[64] = {};
@@ -392,6 +438,11 @@ void Application::begin() {
       startupHealthy = false;
     }
   }
+  // Монтирование LittleFS — самая долгая пауза без чтения UART. Ответить Z80
+  // прошивка ещё не может, а непрочитанный поток за это время переполняет
+  // приёмник; после переполнения драйвер сбрасывает аппаратную очередь, и
+  // приёмник способен заткнуться насовсем.
+  transport_.discardInput();
 
 #if ZIFI_DIAGNOSTIC_LOG
   // Журнал монтирует тот же именованный LittleFS-раздел, поэтому запускаем
@@ -427,6 +478,7 @@ void Application::begin() {
     snprintf(lastError_, sizeof(lastError_), "vfs bridge init");
     startupHealthy = false;
   }
+  transport_.discardInput();
 
   if (xTaskCreatePinnedToCore(networkTaskEntry, "zifi-net",
                               kNetworkStackBytes, this, kNetworkPriority,
@@ -437,6 +489,7 @@ void Application::begin() {
   }
   const uint32_t started = millis();
   while (!networkReady_ && static_cast<uint32_t>(millis() - started) < 1000) {
+    transport_.discardInput();
     delay(1);
   }
   if (!networkReady_) {
@@ -543,18 +596,38 @@ void Application::networkTaskLoop() {
   // Всё прикладное состояние Wi-Fi принадлежит ядру 0. ARDUINO_EVENT_RUNNING_CORE
   // также закреплён за ядром 0 в platformio.ini. Ядро 1 общается с сетью только
   // через очереди, поэтому UART/VFS не блокируется на DNS, AP или UDP.
+  //
+  // Задача объявляет себя запущенной до включения радио: begin() ждёт этот
+  // признак не дольше секунды и иначе счёл бы прошивку негодной, а для свежего
+  // OTA-образа это откат на прежний слот.
+  networkReady_ = true;
+  while (millis() < radioSettleUntilMs_) {
+    // Переходник подаёт 3,3 В основной платы прямо на пад 3V3 модуля, минуя
+    // его LDO. Пока это питание после включения Evo не установилось, импульс
+    // тока от включения радио сбрасывал модуль — ровно тогда, когда Z80
+    // впервые ищет ESP.
+    vTaskDelay(pdMS_TO_TICKS(25));
+  }
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+  if (radioBrownout_) {
+    // Прошлый запуск кончился сбросом по просадке: 3,3 В основной платы на
+    // пределе. Первую ассоциацию делаем на пониженной мощности — слабый
+    // сигнал лучше, чем повторный сброс по кругу.
+    WiFi.setTxPower(WIFI_POWER_13dBm);
+  }
   WiFi.setAutoReconnect(true);
   if (config_.ssid()[0] != 0) {
     const char* password = config_.password();
     WiFi.begin(config_.ssid(), password);
     snprintf(activeSsid_, sizeof(activeSsid_), "%s", config_.ssid());
     snprintf(activePassword_, sizeof(activePassword_), "%s", password);
+    // Попытка пошла. Команда WIFI_INI от Z80 должна её дождаться, а не начать
+    // заново: см. connectWifi.
+    wifiBeganMs_ = millis() | 1;
   }
   diagnosticLogEvent("NET task-start wifi_status=%d",
                      static_cast<int>(WiFi.status()));
-  networkReady_ = true;
 
   uint8_t token = 0;
   uint32_t lastDiagnosticFlushMs = 0;
@@ -618,27 +691,60 @@ bool Application::connectWifi(const char* ssid, const char* password) {
     return false;
   }
   const char* safePassword = password == nullptr ? "" : password;
-  if (WiFi.status() == WL_CONNECTED && strcmp(activeSsid_, ssid) == 0 &&
-      strcmp(activePassword_, safePassword) == 0) {
+  const bool sameNetwork = strcmp(activeSsid_, ssid) == 0 &&
+                           strcmp(activePassword_, safePassword) == 0;
+  const wl_status_t status = WiFi.status();
+  if (status == WL_CONNECTED && sameNetwork) {
+    onWifiConnected();
     return true;
   }
 
-  WiFi.disconnect(false, false);
-  delay(10);
-  WiFi.begin(ssid, safePassword);
+  // Главное правило: уже идущее подключение к той же сети не обрывать, а
+  // дожидаться. Повторять его будет само Arduino (setAutoReconnect).
+  // WL_STOPPED в ядре Arduino 2.x нет, поэтому остановленное радио видно
+  // только как WL_NO_SHIELD.
+  const bool restart =
+      !sameNetwork ||                   // другая сеть или другой пароль
+      status == WL_CONNECT_FAILED ||    // неверный пароль: Arduino не повторяет
+      status == WL_NO_SHIELD ||         // радио не запущено
+      wifiBeganMs_ == 0 ||              // попытки не было вовсе
+      static_cast<uint32_t>(millis() - wifiBeganMs_) >= kWifiAttemptMs;
+  if (restart) {
+    WiFi.disconnect(false, false);
+    delay(10);
+    WiFi.begin(ssid, safePassword);
+    // Сеть запоминается в начале попытки, а не после успеха: иначе следующая
+    // команда сочтёт её другой и оборвёт то, что почти подключилось.
+    snprintf(activeSsid_, sizeof(activeSsid_), "%s", ssid);
+    snprintf(activePassword_, sizeof(activePassword_), "%s", safePassword);
+    wifiBeganMs_ = millis() | 1;
+    wifiConfigured_ = false;
+  }
   const uint32_t started = millis();
   while (WiFi.status() != WL_CONNECTED &&
          static_cast<uint32_t>(millis() - started) < kWifiTimeoutMs) {
     vTaskDelay(pdMS_TO_TICKS(25));
   }
   if (WiFi.status() != WL_CONNECTED) {
+    // Попытка не обрывается: она продолжается в фоне, и следующая команда
+    // Z80 застанет её уже законченной.
     return false;
   }
-  snprintf(activeSsid_, sizeof(activeSsid_), "%s", ssid);
-  snprintf(activePassword_, sizeof(activePassword_), "%s", safePassword);
+  onWifiConnected();
+  return true;
+}
+
+// Разовые шаги на одно подключение: время по NTP и состояние прокси.
+// Подключение может завершиться уже после ответа Z80, поэтому их делает та
+// команда, которая первой застала сеть поднятой.
+void Application::onWifiConnected() {
+  if (wifiConfigured_) {
+    return;
+  }
+  wifiConfigured_ = true;
   configTime(config_.timezoneHours() * 3600, 0, "pool.ntp.org", "time.google.com");
   updateProxyState();
-  return true;
+  proxyUpdated_ = true;
 }
 
 void Application::updateProxyState() {
@@ -730,11 +836,17 @@ void Application::processWifiIni() {
     setNetworkError("ini cache:%s",
                     configStoreReady_ ? error : "unavailable");
   }
+  proxyUpdated_ = false;
   const bool connected = connectWifi(config_.ssid(), config_.password());
   if (!connected) {
     setNetworkError("wifi timeout");
   }
-  updateProxyState();
+  if (!proxyUpdated_) {
+    // Сеть была поднята раньше, connectWifi прокси не проверял, а новый ini
+    // мог его сменить. В любом случае проверка идёт ровно один раз: каждая
+    // стоит до трёх секунд, а Z80 ждёт ответа на WIFI_INI.
+    updateProxyState();
+  }
   prepareWifiResponse(kRespWifiIni, connected);
 }
 
@@ -1453,11 +1565,14 @@ void Application::handleSysInfo() {
   const int length = snprintf(
       reinterpret_cast<char*>(response_), sizeof(response_),
       "RAM:%uB PSRAM:%u/%uB Flash:%uB Sketch:%uB RST:%u "
-      "CORE:UART+VFS1/NET+EVT0 NETSTK:%uB CTRL:%s "
+      "UARTRX:%u/%u/%u CORE:UART+VFS1/NET+EVT0 NETSTK:%uB CTRL:%s "
       "VFSBUF:%s:%u+%u PROXY:%s FW:%s",
       ESP.getFreeHeap(), ESP.getFreePsram(), ESP.getPsramSize(),
       ESP.getFlashChipSize(), ESP.getSketchSize(),
       static_cast<unsigned>(esp_reset_reason()),
+      static_cast<unsigned>(transport_.parser().resyncCount()),
+      static_cast<unsigned>(transport_.parser().badChecksumCount()),
+      static_cast<unsigned>(transport_.stallRecoveries()),
       static_cast<unsigned>(networkTask_ != nullptr
                                 ? uxTaskGetStackHighWaterMark(networkTask_)
                                 : 0),
@@ -1584,6 +1699,9 @@ void Application::pollUart() {
   if (transport_.poll(packet)) {
     handle(packet);
   } else {
+    // Проверка идёт только на холостом ходу. Если приёмник UART0 заткнулся,
+    // прошивка переоткроет его сама — без кнопки RESET на модуле.
+    transport_.checkStall(millis());
     // Та же пауза до 1 мс, что прежний delay(1), но заявка моста будит сразу.
     vfsBridge_.waitForRequest(1);
   }

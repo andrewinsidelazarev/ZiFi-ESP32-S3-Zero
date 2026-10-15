@@ -25,6 +25,10 @@
 ;     10, 20, 30, 60, 120 секунд, дальше каждые 5 минут, пока не получится
 ;     (RetryDelays). Перед повтором надпись об ошибке стирается и снова
 ;     пишется «Запрос погоды…».
+; Повтор не шлёт zifi.ini заново: как только ESP подтвердила его приём
+; (IniSent), подключение она доводит сама, а повторный WIFI_INI только обрывал
+; бы его. Поэтому повтор — это сразу WEATHER_GET, и прежняя погода на экране
+; при неудаче остаётся.
 ; Любая клавиша закрывает заставку.
 REFETCH_MINUTES equ 60
 
@@ -44,6 +48,7 @@ Saver_Run:
         xor a
         ld (WeatherValid),a
         ld (WifiReady),a
+        ld (IniSent),a
         ld (RefetchDue),a
         ld (MinutesSinceFetch),a
         ld (RetryIndex),a
@@ -107,6 +112,9 @@ Saver_Refetch:
         ld a,(WifiReady)
         or a
         jr nz,.request
+        ld a,(IniSent)
+        or a
+        jr nz,.request                  ; ini уже у ESP: она доводит сеть сама
         call Weather_Fetch              ; сеть ещё не поднималась — полный путь
         jr .done
 .request:

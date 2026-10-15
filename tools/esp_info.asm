@@ -154,6 +154,9 @@ DrawInfo:
         ld hl,KeyReset
         ld de,LabelReset
         call PrintNamedField
+        ld hl,KeyUartRx
+        ld de,LabelUartRx
+        call PrintNamedField
         ld hl,KeyCore
         ld de,LabelCore
         call PrintNamedField
@@ -406,6 +409,10 @@ KeyPsram:        db "PSRAM:",0
 KeyFlash:        db "Flash:",0
 KeySketch:       db "Sketch:",0
 KeyReset:        db "RST:",0
+; Три счётчика приёмника UART0: ресинк, негодная контрольная сумма,
+; переоткрытие самого приёмника. Прошивки до исправления холодного старта поле
+; не присылают — тогда в строке стоит n/a.
+KeyUartRx:       db "UARTRX:",0
 KeyCore:         db "CORE:",0
 KeyNetStack:     db "NETSTK:",0
 KeyControl:      db "CTRL:",0
@@ -418,6 +425,7 @@ LabelPsram:      db "PSRAM: ",0
 LabelFlash:      db "Flash: ",0
 LabelSketch:     db "Application: ",0
 LabelReset:      db "Reset reason: ",0
+LabelUartRx:     db "UART RX: ",0
 LabelCore:       db "Cores: ",0
 LabelNetStack:   db "Network stack: ",0
 LabelControl:    db "Control buffer: ",0

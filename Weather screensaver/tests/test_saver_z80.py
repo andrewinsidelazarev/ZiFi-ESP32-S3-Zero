@@ -323,6 +323,20 @@ class SaverTests(unittest.TestCase):
             self.assertAlmostEqual(gap, want, delta=3, msg=f'паузы {gaps}')
         self.assertTrue(all(abs(g - 300) <= 3 for g in gaps[len(expected):]), gaps)
 
+    def test_retry_does_not_resend_ini(self) -> None:
+        # Медленная точка доступа: ESP приняла zifi.ini, но ответила «сеть не
+        # поднялась». Повтор обязан идти сразу WEATHER_GET — повторный
+        # WIFI_INI обрывал бы подключение, которое ESP доводит в фоне, и
+        # погода не приходила бы никогда.
+        esp = VirtualEsp(records=[None], wifi_ok=False,
+                         error_text=b'weather:no wifi')
+        h = Harness(esp, self.START, key_frame=400, frame_ms=1000)
+        h.run()
+        inis = [command for command, _ in esp.commands if command == 0x03]
+        self.assertEqual(len(inis), 1, 'zifi.ini уходит ровно один раз')
+        self.assertGreaterEqual(esp.weather_requests, 3,
+                                'повторы идут командой WEATHER_GET')
+
     def test_no_retry_without_zifi(self) -> None:
         esp = VirtualEsp(present=False)
         h = Harness(esp, self.START, key_frame=400, frame_ms=1000)
