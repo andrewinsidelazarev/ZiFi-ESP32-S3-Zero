@@ -750,6 +750,9 @@ void Application::onWifiConnected() {
 void Application::updateProxyState() {
   const char* host = config_.proxyHost();
   const uint16_t port = config_.proxyPort();
+  // Режим «только через прокси» берётся из zifi.ini при любом исходе пробы
+  // ниже: с недоступным прокси HTTPS обязан дать ошибку, а не уйти напрямую.
+  NetClient::setProxyHttpsAlways(config_.proxyHttpsAlways());
   if (host == nullptr || *host == 0) {
     proxyStatus_ = 0;
     activeProxy_[0] = 0;

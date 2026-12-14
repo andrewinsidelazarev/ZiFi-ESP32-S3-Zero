@@ -1,5 +1,8 @@
 #include "zifi/net_client.hpp"
 
+#include "zifi/net_probe.hpp"
+#include "zifi/proxy_tunnel.hpp"
+
 #include <Arduino.h>
 
 #include <ctype.h>
@@ -8,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 namespace zifi {
 namespace {
@@ -51,6 +55,36 @@ bool isRedirectStatus(uint16_t statusCode) {
          statusCode == 307 || statusCode == 308;
 }
 
+// --- Открытие TLS: перебор адресов узла --------------------------------------
+//
+// Декабрь 2026: у человека онлайн-обновление и WC Update отвечали
+// «tls: ERROR - Generic error», а остальная сеть работала. Этот текст — код −1
+// клиента TLS ядра Arduino: TCP не соединился либо рукопожатие не уложилось в
+// срок. Прошивка брала у DNS один адрес и делала одну попытку; у
+// raw.githubusercontent.com адресов четыре, и когда провайдер пропускает лишь
+// часть из них, одна попытка обречена. Теперь при неудаче берутся все адреса
+// узла, одновременной пробой выясняется, какие отвечают, и TLS идёт к ним.
+
+// Окно на TCP-соединение с одним адресом — те же 8 с, что у обычного HTTP
+// (см. open). lwIP повторяет SYN через 3 с: в окно попадает и первый SYN, и
+// его повтор. Это же число клиент TLS ядра берёт сроком на запись, поэтому
+// меньше 8 с — срока sendAll — его делать нельзя.
+constexpr uint32_t kTcpConnectSeconds = 8;
+constexpr uint32_t kTlsHandshakeSeconds = 12;
+// После этого срока новые попытки не начинаются. Z80 ждёт дольше: update.sna
+// раз в 5 с проверяет ESP командой PING, WC Update терпит 60 с тишины.
+constexpr uint32_t kTlsOpenBudgetMs = 30000;
+constexpr unsigned kTlsMaxAttempts = 4;
+// Срок на туннель: соединение с прокси, запрос и его ответ. Прокси отвечает,
+// только соединившись с узлом, — отсюда запас.
+constexpr uint32_t kProxyTunnelMs = 10000;
+// Учётная запись прокси — та же, что в запросах обычного HTTP ниже.
+constexpr char kProxyAuthorization[] = "Basic eng6eng=";
+
+Ipv4 toIpv4(const IPAddress& address) {
+  return Ipv4{{address[0], address[1], address[2], address[3]}};
+}
+
 }  // namespace
 
 NetClient::NetClient()
@@ -64,9 +98,6 @@ NetClient::NetClient()
       bodyExpected_(0),
       bodyReceived_(0),
       bodyLastActivityMs_(0),
-      proxyHost_{},
-      proxyPort_(0),
-      proxyEnabled_(false),
       httpHeader_{},
       httpHost_{},
       httpPath_{},
@@ -74,7 +105,14 @@ NetClient::NetClient()
       redirectLocation_{},
       pending_{},
       pendingOffset_(0),
-      pendingLength_(0) {}
+      pendingLength_(0),
+      goodRoutes_{},
+      goodNext_(0) {}
+
+char NetClient::proxyHost_[128] = {};
+uint16_t NetClient::proxyPort_ = 0;
+bool NetClient::proxyEnabled_ = false;
+bool NetClient::proxyHttpsAlways_ = false;
 
 bool NetClient::active() {
   return pendingLength_ > pendingOffset_ ||
@@ -130,25 +168,280 @@ bool NetClient::openTls(const char* host, uint16_t port,
     caBundleLoaded_ = true;
   }
   secureClient_.setNoDelay(true);
-  secureClient_.setHandshakeTimeout(12);
-  if (!secureClient_.connect(host, port, 12000)) {
-    char detail[48]{};
-    secureClient_.lastError(detail, sizeof(detail));
-    close();
-    if (detail[0] != 0) {
-      if (error != nullptr && errorSize != 0) {
-        snprintf(error, errorSize, "tls: %.40s", detail);
-      }
-    } else {
-      setError(error, errorSize, "tls connect failed");
+  secureClient_.setHandshakeTimeout(kTlsHandshakeSeconds);
+
+  const uint32_t started = millis();
+  unsigned attempts = 0;
+  int code = 0;
+  char detail[48]{};
+  char proxyWhy[16]{};
+  bool proxyTried = false;
+  Ipv4List tried;
+
+  // «proxy_https: always» в zifi.ini: только через прокси. Прямого пути тут
+  // нет намеренно — иначе отказ прокси прошёл бы незамеченным.
+  if (proxyHttpsAlways_) {
+    if (!proxyUsable()) {
+      // Прокси в zifi.ini не задан либо не ответил при подключении к Wi-Fi.
+      setError(error, errorSize, "px:off");
+      return false;
     }
+    if (connectTlsViaProxy(host, port, proxyWhy, sizeof(proxyWhy))) {
+      setError(error, errorSize, "");
+      return true;
+    }
+    if (error != nullptr && errorSize != 0) {
+      snprintf(error, errorSize, "px:%s", proxyWhy);
+    }
+    return false;
+  }
+
+  // Как узел открылся в прошлый раз. Если через прокси — сразу туда: прямой
+  // путь у этого провайдера уже не сработал, и ждать его заново незачем.
+  Ipv4 first{};
+  bool viaProxy = false;
+  bool remembered = recallRoute(host, first, viaProxy);
+  if (remembered && viaProxy) {
+    if (proxyUsable()) {
+      proxyTried = true;
+      if (connectTlsViaProxy(host, port, proxyWhy, sizeof(proxyWhy))) {
+        setError(error, errorSize, "");
+        return true;
+      }
+    }
+    forgetRoute(host);
+    remembered = false;
+  }
+
+  // Шаг 1 — обычный путь, как раньше: один адрес. Либо тот, по которому узел
+  // ответил в прошлый раз, либо первый от сервера имён из настроек сети.
+  bool haveFirst = remembered;
+  if (!haveFirst) {
+    IPAddress resolved;
+    if (WiFi.hostByName(host, resolved)) {
+      first = toIpv4(resolved);
+      haveFirst = ipv4Usable(first);
+    }
+  }
+  if (haveFirst) {
+    tried.add(first);
+    ++attempts;
+    if (connectTlsTo(first, port, host, code, detail, sizeof(detail))) {
+      rememberRoute(host, first, false);
+      setError(error, errorSize, "");
+      return true;
+    }
+    if (remembered) {
+      forgetRoute(host);
+    }
+  }
+
+  // Шаг 2 — прямо не вышло: туннель через прокси из zifi.ini. Он идёт раньше
+  // перебора адресов: прокси выручает при любой причине отказа, в том числе
+  // когда провайдер не пускает к узлу вовсе, и отвечает за секунду-две.
+  if (!proxyTried && proxyUsable()) {
+    proxyTried = true;
+    if (connectTlsViaProxy(host, port, proxyWhy, sizeof(proxyWhy))) {
+      rememberRoute(host, first, true);
+      setError(error, errorSize, "");
+      return true;
+    }
+  }
+
+  // Что сказать, если дальше дело не пойдёт: итог шага 1. Тексты отказа
+  // короткие намеренно: update.sna показывает после «update-check:» только
+  // 25 знаков.
+  char text[48]{};
+  if (!haveFirst) {
+    snprintf(text, sizeof(text), "dns failed");
+  } else if (code == -1) {
+    snprintf(text, sizeof(text), "tls t/o %u.%u.%u.%u", first.b[0], first.b[1],
+             first.b[2], first.b[3]);
+  } else if (detail[0] != 0) {
+    snprintf(text, sizeof(text), "tls: %.40s", detail);
+  } else {
+    snprintf(text, sizeof(text), "tls connect failed");
+  }
+
+  // Шаг 3 — прокси нет или он не помог: все адреса узла. Уже испытанный адрес
+  // тоже идёт в список, последним: проба покажет, жив ли он, и, если других
+  // нет, по нему будет сделана вторая попытка. Если время уже вышло (и прямой
+  // путь, и прокси висели до своих сроков), перебор не начинается: Z80 ждёт
+  // ответа не бесконечно.
+  Ipv4List addresses;
+  IPAddress literal;
+  const bool timeLeft =
+      static_cast<uint32_t>(millis() - started) < kTlsOpenBudgetMs;
+  if (timeLeft && !literal.fromString(host)) {
+    const Ipv4 servers[2] = {toIpv4(WiFi.dnsIP(0)), toIpv4(WiFi.dnsIP(1))};
+    collectAddresses(host, servers, 2, tried, addresses);
+  }
+  for (size_t index = 0; index < tried.size(); ++index) {
+    addresses.add(tried[index]);
+  }
+
+  size_t aliveCount = 0;
+  if (timeLeft && addresses.size() == 0) {
+    snprintf(text, sizeof(text), "dns failed");
+  } else if (timeLeft) {
+    // Шаг 4 — проба всех адресов разом и TLS к ответившим.
+    uint8_t alive[Ipv4List::kCapacity];
+    aliveCount = tcpProbe(addresses, port, alive);
+    if (aliveCount == 0) {
+      // «tcp 0/4» — на TCP не ответил ни один адрес из четырёх.
+      const Ipv4& shown = addresses[0];
+      snprintf(text, sizeof(text), "tcp 0/%u %u.%u.%u.%u",
+               static_cast<unsigned>(addresses.size()), shown.b[0], shown.b[1],
+               shown.b[2], shown.b[3]);
+    } else {
+      Ipv4 last = addresses[alive[0]];
+      bool probedAttempt = false;
+      code = 0;
+      detail[0] = 0;
+      // Первый проход — адреса, по которым ещё не ходили; второй — повтор уже
+      // испытанного: неудача шага 1 могла быть случайной потерей пакетов.
+      for (unsigned pass = 0; pass < 2; ++pass) {
+        for (size_t index = 0; index < aliveCount; ++index) {
+          const Ipv4& address = addresses[alive[index]];
+          if (tried.contains(address) != (pass == 1)) {
+            continue;
+          }
+          // Новая попытка начинается, только пока есть время.
+          if (attempts >= kTlsMaxAttempts ||
+              static_cast<uint32_t>(millis() - started) >= kTlsOpenBudgetMs) {
+            continue;
+          }
+          probedAttempt = true;
+          ++attempts;
+          last = address;
+          if (connectTlsTo(address, port, host, code, detail,
+                           sizeof(detail))) {
+            rememberRoute(host, address, false);
+            setError(error, errorSize, "");
+            return true;
+          }
+        }
+      }
+      if (!probedAttempt) {
+        // Проба прошла, но время вышло раньше попытки: остаётся итог шага 1.
+      } else if (code == -1) {
+        // −1 клиента TLS: TCP отвечает (проба прошла), а рукопожатие не
+        // уложилось в срок. В хвосте — сколько адресов из скольких ответили.
+        snprintf(text, sizeof(text), "tls t/o %u.%u.%u.%u tcp %u/%u",
+                 last.b[0], last.b[1], last.b[2], last.b[3],
+                 static_cast<unsigned>(aliveCount),
+                 static_cast<unsigned>(addresses.size()));
+      } else if (detail[0] != 0) {
+        snprintf(text, sizeof(text), "tls: %.40s", detail);
+      } else {
+        snprintf(text, sizeof(text), "tls connect failed");
+      }
+    }
+  }
+
+  if (error != nullptr && errorSize != 0) {
+    if (proxyTried) {
+      // Прокси тоже пробовали. Его причина идёт первой: она короткая, и в
+      // узком окне update.sna рядом с ней ещё помещается вид прямого отказа.
+      snprintf(error, errorSize, "px:%s %s", proxyWhy, text);
+    } else {
+      snprintf(error, errorSize, "%s", text);
+    }
+  }
+  return false;
+}
+
+bool NetClient::connectTlsTo(const Ipv4& address, uint16_t port,
+                             const char* host, int& code, char* detail,
+                             size_t detailSize) {
+  // До соединения setTimeout задаёт окно TCP, после — тайм-аут чтения и записи.
+  secureClient_.setTimeout(kTcpConnectSeconds);
+  const IPAddress ip(address.b[0], address.b[1], address.b[2], address.b[3]);
+  // Имя узла передаётся отдельно от адреса: по нему идёт SNI и сверяется
+  // сертификат. Проверка та же, что при соединении по имени.
+  if (secureClient_.connect(ip, port, host, nullptr, nullptr, nullptr)) {
+    secureClient_.setTimeout(8);
+    transport_ = &secureClient_;
+    transportTls_ = true;
+    code = 0;
+    return true;
+  }
+  if (detailSize != 0) {
+    detail[0] = 0;
+  }
+  code = secureClient_.lastError(detail, detailSize);
+  secureClient_.stop();
+  return false;
+}
+
+bool NetClient::proxyUsable() const {
+  return proxyEnabled_ && proxyHost_[0] != 0 && proxyPort_ != 0;
+}
+
+bool NetClient::connectTlsViaProxy(const char* host, uint16_t port, char* why,
+                                   size_t whySize) {
+  IPAddress proxy;
+  if (!WiFi.hostByName(proxyHost_, proxy)) {
+    snprintf(why, whySize, "dns");
+    return false;
+  }
+  const int tunnel =
+      proxyTunnelOpen(toIpv4(proxy), proxyPort_, kProxyAuthorization, host,
+                      port, kProxyTunnelMs, why, whySize);
+  if (tunnel < 0) {
+    return false;
+  }
+  // Сертификат и имя проверяются у самого узла, как при прямом соединении:
+  // прокси только перекладывает байты.
+  if (!secureClient_.startOverSocket(tunnel, host,
+                                     kTcpConnectSeconds * 1000)) {
+    snprintf(why, whySize, "tls");
     return false;
   }
   secureClient_.setTimeout(8);
   transport_ = &secureClient_;
   transportTls_ = true;
-  setError(error, errorSize, "");
   return true;
+}
+
+bool NetClient::recallRoute(const char* host, Ipv4& address,
+                            bool& viaProxy) const {
+  for (const GoodRoute& entry : goodRoutes_) {
+    if (entry.host[0] != 0 && strcasecmp(entry.host, host) == 0) {
+      address = entry.address;
+      viaProxy = entry.viaProxy;
+      return true;
+    }
+  }
+  return false;
+}
+
+void NetClient::rememberRoute(const char* host, const Ipv4& address,
+                              bool viaProxy) {
+  if (strlen(host) >= sizeof(goodRoutes_[0].host)) {
+    return;
+  }
+  for (GoodRoute& entry : goodRoutes_) {
+    if (entry.host[0] != 0 && strcasecmp(entry.host, host) == 0) {
+      entry.address = address;
+      entry.viaProxy = viaProxy;
+      return;
+    }
+  }
+  GoodRoute& entry = goodRoutes_[goodNext_];
+  goodNext_ = static_cast<uint8_t>(
+      (goodNext_ + 1) % (sizeof(goodRoutes_) / sizeof(goodRoutes_[0])));
+  snprintf(entry.host, sizeof(entry.host), "%s", host);
+  entry.address = address;
+  entry.viaProxy = viaProxy;
+}
+
+void NetClient::forgetRoute(const char* host) {
+  for (GoodRoute& entry : goodRoutes_) {
+    if (strcasecmp(entry.host, host) == 0) {
+      entry.host[0] = 0;
+    }
+  }
 }
 
 bool NetClient::sendAll(const uint8_t* data, size_t length,

@@ -176,7 +176,9 @@ WC: `CPU_FREQ=2`) и при выходе возвращает частоту и�
 - прошивка ESP `s3-native-0.6.94` с командами обновлятора (старая прошивка
   ответит `ERROR: unsupported:25`);
 - Wild Commander Improved;
-- `/zifi/zifi.ini` с доступом Wi-Fi в интернет.
+- `/zifi/zifi.ini` с доступом Wi-Fi в интернет. Если провайдер не пускает ESP
+  к GitHub (`tls: ERROR - Generic error`), нужны прошивка 0.6.96 и прокси в
+  `zifi.ini` — см. [корневой README](../README.md#если-github-не-открывается).
 
 ## Сборка
 

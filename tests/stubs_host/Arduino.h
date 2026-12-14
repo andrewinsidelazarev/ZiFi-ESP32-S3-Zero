@@ -69,6 +69,9 @@ class HardwareSerial {
   void setRxBufferSize(size_t) {}
   void setTxBufferSize(size_t) {}
   void setDebugOutput(bool) {}
+  // Прошивка переоткрывает UART0, когда его приёмник заткнулся (0.6.95). На ПК
+  // закрывать нечего, а очередь «от Z80» обязана пережить переоткрытие.
+  void end() {}
 
   // Приёмная сторона: то, что «Z80» уже прислал в ответ.
   int available() {
